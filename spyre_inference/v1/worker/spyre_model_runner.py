@@ -65,7 +65,11 @@ from vllm.v1.worker.cpu_model_runner import _torch_cuda_wrapper
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 from spyre_inference import envs
-from spyre_inference.custom_ops.utils import convert, convert_tensor_tree
+from spyre_inference.custom_ops.utils import (
+    convert,
+    convert_tensor_tree,
+    convert_tensor_tree_persistent,
+)
 from spyre_inference.models import check_spyre_model
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.models.mistral import reset_llama4_scale_cache
@@ -416,6 +420,9 @@ class _SpyreModelWrapper:
         object.__setattr__(
             self, "_keep_aux_hidden_states_on_device", keep_aux_hidden_states_on_device
         )
+        # Persistent int64 input buffers, one per (leaf, bucket); see
+        # ``__call__``. Allocated lazily by the first conversion of each key.
+        object.__setattr__(self, "_int64_buffers", {})
 
     @contextmanager
     def outputs_on_host(self):
@@ -432,12 +439,24 @@ class _SpyreModelWrapper:
         # stock torch-spyre SDSC cannot schedule integer add (warmup crash
         # ``0_add``). RoBERTa ``position_ids + padding_idx`` is applied on the
         # host in ``_preprocess``, before this copy.
+        # The conversion lands in persistent buffers, one per (leaf, bucket):
+        # a leaf's first step at a bucket allocates its device buffer, every
+        # later step at that bucket copies the new values in (one H2D), so
+        # each input's device address is constant per (graph, bucket).
         is_integer = lambda t: t.dtype in (torch.int32, torch.int64)
-        args_converted = convert_tensor_tree(
-            args, device=self._spyre_device, dtype=torch.int64, predicate=is_integer
+        args_converted = convert_tensor_tree_persistent(
+            args,
+            cache=self._int64_buffers,
+            device=self._spyre_device,
+            dtype=torch.int64,
+            predicate=is_integer,
         )
-        kwargs_converted = convert_tensor_tree(
-            kwargs, device=self._spyre_device, dtype=torch.int64, predicate=is_integer
+        kwargs_converted = convert_tensor_tree_persistent(
+            kwargs,
+            cache=self._int64_buffers,
+            device=self._spyre_device,
+            dtype=torch.int64,
+            predicate=is_integer,
         )
 
         # The Llama-4 scale cache keys on `positions` identity, blind to an in-place rewrite.

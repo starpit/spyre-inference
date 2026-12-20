@@ -23,7 +23,7 @@ from functools import lru_cache
 from typing import Sequence
 
 import torch
-from torch.utils._pytree import tree_map
+from torch.utils._pytree import tree_flatten_with_path, tree_map, tree_unflatten
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -159,15 +159,86 @@ def convert_tensor_tree(value, *, device=None, dtype=None, predicate=None):
     return tree_map(_convert, value)
 
 
+def _convert_into_op_func(tensor: torch.Tensor, buffer: torch.Tensor) -> torch.Tensor:
+    """Opaque-op body: refresh a persistent converted buffer with new values.
+
+    The buffer keeps its device address across steps; only its values change.
+    A host source is copied in over the device's current stream (one H2D),
+    and the copy completes before returning, so a later step may overwrite
+    the buffer only after the device finished reading it. The host source is
+    fully read before the copy returns, so the caller may reuse it at once.
+    """
+    if tensor.device.type != "cpu":
+        raise RuntimeError(
+            "spyre_convert_into refreshes a device buffer from the host; "
+            f"got a source on {tensor.device.type}."
+        )
+    src = tensor if tensor.dtype == buffer.dtype else tensor.to(buffer.dtype)
+    from torch_spyre._C import copy_tensor
+
+    copy_tensor(src, buffer, non_blocking=True)
+    return buffer
+
+
+def _convert_into_op_fake(tensor: torch.Tensor, buffer: torch.Tensor) -> torch.Tensor:
+    return buffer
+
+
+def convert_into(tensor, buffer):
+    """Copy `tensor`'s values into the persistent converted `buffer`.
+
+    Routes through the opaque custom op `torch.ops.vllm.spyre_convert_into`
+    for the same reason `convert` hides its transfer: the copy stays
+    invisible to torch.compile / Dynamo.
+    """
+    return torch.ops.vllm.spyre_convert_into(tensor, buffer)
+
+
+def convert_tensor_tree_persistent(
+    value, *, cache, device=None, dtype=None, predicate=None
+):
+    """Convert matching tensors throughout a nested value into persistent buffers.
+
+    Each matching leaf is keyed by its tree path and shape: the first
+    conversion allocates the device buffer, and every later call with the
+    same key copies the new values into that buffer (one H2D) instead of
+    allocating a fresh one. The shape is the bucket the caller padded the
+    input to, so the cache holds one buffer per (leaf, bucket) and every
+    per-launch fact of the input side is constant per (graph, bucket).
+    """
+
+    leaves, spec = tree_flatten_with_path(value)
+    out = []
+    for path, leaf in leaves:
+        if isinstance(leaf, torch.Tensor) and (predicate is None or predicate(leaf)):
+            key = (path, leaf.shape)
+            buf = cache.get(key)
+            if buf is None:
+                buf = convert(leaf, device=device, dtype=dtype)
+                cache[key] = buf
+            else:
+                buf = convert_into(leaf, buf)
+            out.append(buf)
+        else:
+            out.append(leaf)
+    return tree_unflatten(out, spec)
+
+
 @lru_cache(maxsize=1)
 def register():
-    """Register the spyre_convert custom op with vLLM."""
+    """Register the spyre_convert custom ops with vLLM."""
     # CompositeExplicitAutograd so the op dispatches regardless of input device
     # (convert is called with both CPU and Spyre input tensors).
     direct_register_custom_op(
         op_name="spyre_convert",
         op_func=_convert_op_func,
         fake_impl=_convert_op_fake,
+        dispatch_key="CompositeExplicitAutograd",
+    )
+    direct_register_custom_op(
+        op_name="spyre_convert_into",
+        op_func=_convert_into_op_func,
+        fake_impl=_convert_into_op_fake,
         dispatch_key="CompositeExplicitAutograd",
     )
     logger.debug_once("Registered custom op: spyre_convert")
